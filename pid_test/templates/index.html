@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>RC Car Speed & PID Dashboard</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; background: #f0f2f5; margin: 0; padding: 20px; }
+        .flex-container { display: flex; justify-content: center; gap: 20px; flex-wrap: wrap; }
+        .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 20px; min-width: 300px; }
+        .chart-card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); width: 480px; }
+        .btn { padding: 12px 20px; margin: 5px; cursor: pointer; border: none; border-radius: 6px; font-weight: bold; transition: 0.2s; }
+        .btn-ctrl { background: #2196F3; color: white; width: 65px; font-size: 20px; }
+        .btn-update { background: #333; color: white; width: 100%; margin-top: 10px; }
+        .btn-reset { background: #f44336; color: white; width: 100%; margin-top: 10px; }
+        #status-bar { background: #fff; padding: 10px; margin-bottom: 20px; border-radius: 8px; color: #555; font-weight: bold; border: 2px solid #ddd; transition: 0.3s; }
+        input { width: 70px; padding: 8px; margin: 5px; border: 1px solid #ddd; border-radius: 4px; text-align: center; }
+        .val { font-size: 28px; font-weight: bold; color: #2196F3; display: block; }
+        .label { font-size: 12px; color: #888; text-transform: uppercase; }
+        /* 로그 섹션 스타일 추가 */
+        .log-container { display: flex; justify-content: space-around; background: #333; color: #00ff00; padding: 10px; border-radius: 8px; font-family: monospace; font-size: 14px; margin-top: 10px; }
+        .log-item { border-right: 1px solid #555; padding: 0 15px; }
+        .log-item:last-child { border: none; }
+    </style>
+</head>
+<body>
+    <h2>🏎️ RC Car Precision Monitoring</h2>
+    
+    <div id="status-bar">Device Status: Ready</div>
+
+    <div class="flex-container">
+        <div class="card">
+            <h3>PID Tuning</h3>
+            Kp <input type="number" id="kp" value="60.0" step="0.1">
+            Ki <input type="number" id="ki" value="1.2" step="0.1">
+            Kd <input type="number" id="kd" value="2.5" step="0.1"><br>
+            <button class="btn btn-update" onclick="sendPID()">UPDATE GAIN</button>
+            <button class="btn btn-reset" onclick="resetEncoder()">RESET ENCODER</button>
+        </div>
+
+        <div class="card">
+            <h3>Live Distance</h3>
+            <div style="display: flex; justify-content: space-around;">
+                <div><span class="label">Current (cm)</span><span id="current-dist" class="val">0.0</span></div>
+                <div style="border-left: 1px solid #eee; padding-left: 20px;">
+                    <span class="label">Target (cm)</span><span class="val" style="color:#666">200.0</span>
+                </div>
+            </div>
+            <div class="log-container">
+                <div class="log-item">P: <span id="log-p">0.0</span></div>
+                <div class="log-item">I: <span id="log-i">0.0</span></div>
+                <div class="log-item">D: <span id="log-d">0.0</span></div>
+                <div class="log-item">PWM: <span id="log-pwm">0</span></div>
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>Control Panel</h3>
+            <button class="btn btn-ctrl" onclick="send('U')">▲</button><br>
+            <button class="btn btn-ctrl" onclick="send('L')">◀</button>
+            <button class="btn btn-ctrl" style="background:#f44336" onclick="send('S')">■</button>
+            <button class="btn btn-ctrl" onclick="send('R')">▶</button><br>
+            <button class="btn btn-ctrl" onclick="send('D')">▼</button>
+        </div>
+    </div>
+
+    <div class="flex-container">
+        <div class="chart-card">
+            <h3>Velocity [m/s] (L vs R)</h3>
+            <canvas id="speedChart"></canvas>
+        </div>
+
+        <div class="chart-card">
+            <h3>Position Trace [cm]</h3>
+            <canvas id="posChart"></canvas>
+        </div>
+    </div>
+
+    <script>
+        const socket = io();
+
+        // 차트 초기화 함수 (기존 유지)
+        function initChart(id, datasets, minY, maxY) {
+            return new Chart(document.getElementById(id).getContext('2d'), {
+                type: 'line',
+                data: { labels: [], datasets: datasets },
+                options: { 
+                    animation: false, 
+                    responsive: true,
+                    scales: { y: { min: minY, max: maxY } },
+                    elements: { line: { tension: 0.2 }, point: { radius: 0 } }
+                }
+            });
+        }
+
+        // 그래프 설정
+        const speedChart = initChart('speedChart', [
+            { label: 'Left Wheel', data: [], borderColor: '#2196F3', fill: false },
+            { label: 'Right Wheel', data: [], borderColor: '#4CAF50', fill: false }
+        ], 0, 1.2);
+
+        const posChart = initChart('posChart', [{
+            label: 'Travel Distance', data: [], borderColor: '#9C27B0', backgroundColor: 'rgba(156, 39, 176, 0.1)', fill: true
+        }], 0, 220);
+
+        // 데이터 수신 및 업데이트
+        socket.on('graph_update', (d) => {
+            // 텍스트 수치 업데이트
+            document.getElementById('current-dist').innerText = d.dist.toFixed(1);
+            document.getElementById('log-p').innerText = d.pTerm.toFixed(1);
+            document.getElementById('log-i').innerText = d.iTerm.toFixed(1);
+            document.getElementById('log-d').innerText = d.dTerm.toFixed(1);
+            document.getElementById('log-pwm').innerText = d.lpwm;
+
+            // 라벨 추가 (X축 시간 흐름)
+            const now = new Date().toLocaleTimeString();
+            speedChart.data.labels.push("");
+            posChart.data.labels.push("");
+
+            // 차트 데이터 한도 초과 시 제거 (최근 50개 유지)
+            if(speedChart.data.labels.length > 50) {
+                [speedChart, posChart].forEach(c => {
+                    c.data.labels.shift();
+                    c.data.datasets.forEach(ds => ds.data.shift());
+                });
+            }
+
+            // 실시간 속도 데이터 주입
+            speedChart.data.datasets[0].data.push(d.spdL);
+            speedChart.data.datasets[1].data.push(d.spdR);
+
+            // 실시간 위치 데이터 주입
+            posChart.data.datasets[0].data.push(d.dist);
+
+            speedChart.update('none');
+            posChart.update('none');
+        });
+
+        // PID 및 제어 명령 (기존 유지)
+        function sendPID() {
+            socket.emit('update_pid', {
+                kp: parseFloat(document.getElementById('kp').value),
+                ki: parseFloat(document.getElementById('ki').value),
+                kd: parseFloat(document.getElementById('kd').value)
+            });
+        }
+
+        function send(c) { socket.emit('control', {cmd: c}); }
+        function resetEncoder() { 
+            socket.emit('reset_encoder');
+            // 로컬 차트 리셋
+            speedChart.data.labels = []; speedChart.data.datasets.forEach(ds => ds.data = []);
+            posChart.data.labels = []; posChart.data.datasets.forEach(ds => ds.data = []);
+        }
+
+        socket.on('pid_confirm', (data) => {
+            const bar = document.getElementById('status-bar');
+            bar.innerText = "✅ Confirmed: " + data.status;
+            bar.style.backgroundColor = "#e8f5e9";
+            bar.style.borderColor = "#4CAF50";
+            bar.style.color = "#2e7d32";
+            setTimeout(() => {
+                bar.innerText = "Device Status: Ready";
+                bar.style.backgroundColor = "#fff";
+                bar.style.borderColor = "#ddd";
+                bar.style.color = "#555";
+            }, 2500);
+        });
+
+        document.onkeydown = (e) => {
+            if (e.repeat) return;
+            let k = e.key.toUpperCase();
+            if(k=='W') send('U'); else if(k=='S') send('D'); 
+            else if(k=='A') send('L'); else if(k=='D') send('R'); 
+            else if(e.key==' ') send('S');
+        };
+    </script>
+</body>
+</html>
